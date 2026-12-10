@@ -519,7 +519,7 @@ def transaction():
 
 def init_db():
     with db_lock():
-        db = load_db() if os.path.exists(DB_FILE) else default_db()
+        db = load_db()
         normalize_db(db, create_admin=True)
         save_db(db)
 
