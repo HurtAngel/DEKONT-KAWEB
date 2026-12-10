@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import io
 import json
@@ -9,8 +10,17 @@ import secrets
 import string
 import threading
 import time
+import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+    load_dotenv(".env.local", override=False)
+except ImportError:
+    pass
 
 try:
     import fcntl
@@ -302,6 +312,7 @@ def default_db():
         "kuponlar": {},
         "slipler": {},
         "harici_odemeler": {},
+        "aethel_checkouts": {},
         "dekontlar": [],
         "epin_urunler": {},
         "ayarlar": dict(DEFAULT_AYARLAR),
@@ -415,6 +426,11 @@ def cleanup_expired_3d(db):
         req["durum"] = "zaman_asimi"
         if req.get("harici_odeme_id") and req["harici_odeme_id"] in db.get("harici_odemeler", {}):
             db["harici_odemeler"][req["harici_odeme_id"]]["durum"] = "zaman_asimi"
+        if req.get("aethel_session_id") and req["aethel_session_id"] in db.get("aethel_checkouts", {}):
+            chk = db["aethel_checkouts"][req["aethel_session_id"]]
+            if chk.get("status") not in ("completed", "failed", "canceled"):
+                chk["status"] = "expired"
+                chk["failure_reason"] = "3D Secure onay süresi doldu"
         del db["bekleyen_kart_onaylari"][oid]
     return len(expired_keys)
 
@@ -989,6 +1005,9 @@ def api_card_decision_3d():
     onay_id = data.get("onay_id")
     karar = data.get("karar")  # "onay" veya "red"
 
+    aethel_webhook_task = None
+    response_payload = None
+
     with transaction() as db:
         email, user = require_user(db)
         req = db.get("bekleyen_kart_onaylari", {}).get(onay_id)
@@ -996,17 +1015,30 @@ def api_card_decision_3d():
             raise ApiError("Onay bekleyen işlem bulunamadı veya süresi doldu.")
 
         if time.time() > float(req.get("bitis_ts", 0)):
+            if req.get("aethel_session_id") and req["aethel_session_id"] in db.get("aethel_checkouts", {}):
+                chk = db["aethel_checkouts"][req["aethel_session_id"]]
+                if chk.get("status") not in ("completed", "failed", "canceled"):
+                    chk["status"] = "expired"
+                    chk["failure_reason"] = "3D Secure onay süresi doldu"
             del db["bekleyen_kart_onaylari"][onay_id]
             raise ApiError("İşlem onay süresi dolduğu için otomatik iptal edildi.")
 
         if karar == "red":
             if req.get("harici_odeme_id") and req["harici_odeme_id"] in db.get("harici_odemeler", {}):
                 db["harici_odemeler"][req["harici_odeme_id"]]["durum"] = "reddedildi"
+            if req.get("tip") == "aethel_checkout":
+                aethel_sid = req.get("aethel_session_id")
+                chk = db.get("aethel_checkouts", {}).get(aethel_sid)
+                if chk and chk.get("status") != "completed":
+                    chk["status"] = "failed"
+                    chk["failure_reason"] = "3D Secure kart sahibi tarafından reddedildi"
+                    chk["updated_at"] = now_str()
+                    aethel_webhook_task = (aethel_sid, "payment.failed", "3D Secure kart sahibi tarafından reddedildi")
             del db["bekleyen_kart_onaylari"][onay_id]
-            return jsonify(status="success", message="Kart harcama talebi reddedildi. (Kupon ve bakiye korundu)")
+            response_payload = {"status": "success", "message": "Kart harcama talebi reddedildi. (Kupon ve bakiye korundu)"}
 
         # ONAY DURUMU
-        if req.get("tip") == "epin":
+        elif req.get("tip") == "epin":
             try:
                 kod, odenecek, _ = execute_epin_delivery(
                     db, req["alici_email"], email, req["urun_id"], req.get("kupon_kodu")
@@ -1015,7 +1047,7 @@ def api_card_decision_3d():
                 del db["bekleyen_kart_onaylari"][onay_id]
                 raise e
             del db["bekleyen_kart_onaylari"][onay_id]
-            return jsonify(status="success", message=f"3D Secure Onaylandı! {odenecek} TL çekildi ve E-Pin alıcıya teslim edildi.")
+            response_payload = {"status": "success", "message": f"3D Secure Onaylandı! {odenecek} TL çekildi ve E-Pin alıcıya teslim edildi."}
 
         elif req.get("tip") == "harici_site":
             tutar = float(req["tutar"])
@@ -1029,7 +1061,49 @@ def api_card_decision_3d():
             if h_id and h_id in db.get("harici_odemeler", {}):
                 db["harici_odemeler"][h_id]["durum"] = "onaylandi"
             del db["bekleyen_kart_onaylari"][onay_id]
-            return jsonify(status="success", message=f"{req.get('isyeri_adi')} harcaması ({tutar} TL) onaylandı.")
+            response_payload = {"status": "success", "message": f"{req.get('isyeri_adi')} harcaması ({tutar} TL) onaylandı."}
+
+        elif req.get("tip") == "aethel_checkout":
+            aethel_sid = req.get("aethel_session_id")
+            chk = db.get("aethel_checkouts", {}).get(aethel_sid)
+            tutar = float(req["tutar"])
+            if user["bakiye"] < tutar:
+                if chk and chk.get("status") != "completed":
+                    chk["status"] = "failed"
+                    chk["failure_reason"] = "Kart bakiyesi yetersiz"
+                    chk["updated_at"] = now_str()
+                del db["bekleyen_kart_onaylari"][onay_id]
+                aethel_webhook_task = (aethel_sid, "payment.failed", "Kart bakiyesi yetersiz")
+                # Commit failure state then notify Aethel before raising
+            else:
+                user["bakiye"] = round(user["bakiye"] - tutar, 2)
+                distribute_kasa_profit(db, email, tutar, f"Aethel Abonelik ({req.get('plan_name') or req.get('plan_id')})")
+                dekont_no = add_dekont(
+                    db, email, "AETHEL_ABONELIK_ODEME", -tutar,
+                    f"3D Onaylı Aethel Abonelik: {req.get('plan_name') or req.get('plan_id')} (Oturum: {aethel_sid})"
+                )
+                if chk:
+                    chk["status"] = "completed"
+                    chk["payer_email"] = email
+                    chk["payment_method"] = "card_3d"
+                    chk["dekont_no"] = dekont_no
+                    chk["completed_at"] = now_str()
+                    chk["updated_at"] = now_str()
+                del db["bekleyen_kart_onaylari"][onay_id]
+                aethel_webhook_task = (aethel_sid, "payment.succeeded", "")
+                response_payload = {
+                    "status": "success",
+                    "message": f"Aethel aboneliği ({tutar} TL) 3D Secure ile onaylandı! Dekont: {dekont_no}"
+                }
+
+    if aethel_webhook_task:
+        sid, evt, reason = aethel_webhook_task
+        dispatch_aethel_webhook_and_persist(sid, evt, reason=reason)
+        if response_payload is None:
+            raise ApiError("Bakiyeniz yetersiz olduğu için işlem tamamlanamadı.")
+
+    if response_payload is not None:
+        return jsonify(**response_payload)
 
     raise ApiError("Bilinmeyen işlem tipi.")
 
@@ -1603,6 +1677,638 @@ def api_v1_odeme_durum(odeme_id):
     if not odeme:
         raise ApiError("Ödeme kaydı bulunamadı.", 404)
     return jsonify(status="success", odeme=odeme)
+
+# ---------------------------------------------------------------------------
+# AETHEL ABONELİK CHECKOUT & HMAC-SHA256 WEBHOOK ENTEGRASYONU
+# ---------------------------------------------------------------------------
+def get_aethel_config():
+    site_url = os.getenv("AETHEL_SITE_URL", "").strip().rstrip("/")
+    webhook_url = os.getenv("AETHEL_WEBHOOK_URL", "").strip()
+    if not webhook_url and site_url:
+        webhook_url = f"{site_url}/api/billing/bank/webhook"
+    verify_url = os.getenv("AETHEL_VERIFY_INTENT_URL", "").strip().rstrip("/")
+    if not verify_url and site_url:
+        verify_url = f"{site_url}/api/billing/bank/verify-intent"
+    try:
+        timeout = max(3, int(float(os.getenv("AETHEL_WEBHOOK_TIMEOUT", "10") or "10")))
+    except (TypeError, ValueError):
+        timeout = 10
+    return {
+        "site_url": site_url,
+        "webhook_url": webhook_url,
+        "verify_intent_url": verify_url,
+        "webhook_secret": os.getenv("AETHEL_WEBHOOK_SECRET", "").strip(),
+        "bank_api_key": os.getenv("AETHEL_BANK_API_KEY", "").strip(),
+        "timeout": timeout,
+    }
+
+def _parse_utc_iso(ts_str):
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        clean = ts_str.strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(clean)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+def _safe_return_url(raw_url):
+    u = str(raw_url or "").strip()
+    if not u:
+        return ""
+    try:
+        parsed = urlparse(u)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return u
+    except Exception:
+        pass
+    return ""
+
+def build_aethel_return_url(base_return_url, checkout_status, session_id="", plan_id=""):
+    safe = _safe_return_url(base_return_url)
+    if not safe:
+        cfg = get_aethel_config()
+        if cfg["site_url"]:
+            safe = cfg["site_url"] + "/"
+        else:
+            return ""
+    parsed = urlparse(safe)
+    qs = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    qs["checkout_status"] = str(checkout_status or "")
+    if session_id:
+        qs["session_id"] = str(session_id)
+    if plan_id:
+        qs["plan_id"] = str(plan_id)
+    return urlunparse((
+        parsed.scheme,
+        parsed.netloc,
+        parsed.path or "/",
+        parsed.params,
+        urlencode(qs),
+        parsed.fragment,
+    ))
+
+def verify_aethel_intent_signature(session_id, username, plan_id, amount, currency, expires_at, sig, secret):
+    if not secret or not sig or not session_id or not username or not plan_id or not expires_at:
+        return False
+    try:
+        amt_str = f"{float(amount):.2f}"
+    except (TypeError, ValueError):
+        return False
+    cur = str(currency or "TRY").strip().upper()
+    payload = f"{session_id}|{username}|{plan_id}|{amt_str}|{cur}|{expires_at}"
+    expected = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, str(sig).strip())
+
+def fetch_and_verify_aethel_intent(params):
+    cfg = get_aethel_config()
+    session_id = str(params.get("session_id") or "").strip()
+    if not session_id:
+        raise ApiError("Ödeme oturumu kimliği (session_id) eksik.", 400)
+
+    q_username = str(params.get("username") or params.get("user") or "").strip()
+    q_plan_id = str(params.get("plan_id") or "").strip()
+    q_plan_name = str(params.get("plan_name") or "").strip()
+    q_currency = str(params.get("currency") or "TRY").strip().upper()
+    q_sig = str(params.get("sig") or "").strip()
+    q_expires = str(params.get("expires_at") or "").strip()
+    q_return_url = _safe_return_url(params.get("return_url"))
+    q_amount = params.get("amount")
+
+    verified_via = None
+    intent = None
+
+    if cfg["verify_intent_url"] and cfg["bank_api_key"]:
+        verify_endpoint = f"{cfg['verify_intent_url']}/{session_id}"
+        try:
+            resp = requests.get(
+                verify_endpoint,
+                headers={"X-Bank-Api-Key": cfg["bank_api_key"]},
+                timeout=cfg["timeout"],
+            )
+        except requests.RequestException as exc:
+            # Fallback to strict HMAC signature check if Aethel verify endpoint is temporarily unreachable
+            if cfg["webhook_secret"] and q_sig and verify_aethel_intent_signature(
+                session_id, q_username, q_plan_id, q_amount, q_currency, q_expires, q_sig, cfg["webhook_secret"]
+            ):
+                verified_via = "hmac_fallback"
+            else:
+                raise ApiError(f"Aethel doğrulama sunucusuna erişilemedi: {exc}", 502)
+        else:
+            if resp.status_code in (401, 403):
+                raise ApiError("Aethel Bank API anahtarı geçersiz veya yetkisiz.", 401)
+            if resp.status_code == 404:
+                raise ApiError("Ödeme oturumu Aethel sisteminde bulunamadı.", 404)
+            if resp.status_code >= 400:
+                raise ApiError("Aethel ödeme oturumu doğrulanamadı.", 400)
+            try:
+                body_json = resp.json()
+            except ValueError:
+                raise ApiError("Aethel doğrulama yanıtı geçersiz.", 502)
+            intent = body_json.get("intent") if isinstance(body_json, dict) else None
+            if not body_json.get("success") or not isinstance(intent, dict):
+                raise ApiError("Aethel ödeme niyeti doğrulanamadı.", 400)
+            if body_json.get("expired") or intent.get("status") == "expired":
+                raise ApiError("Bu ödeme oturumunun süresi dolmuştur.", 410)
+            verified_via = "verify_intent_api"
+
+    if intent is not None:
+        username = str(intent.get("username") or q_username).strip()
+        plan_id = str(intent.get("plan_id") or q_plan_id).strip()
+        plan_name = str(intent.get("plan_name") or q_plan_name or plan_id).strip()
+        amount = round(float(intent.get("amount") if intent.get("amount") is not None else (q_amount or 0)), 2)
+        currency = str(intent.get("currency") or q_currency or "TRY").strip().upper()
+        expires_at = str(intent.get("expires_at") or q_expires).strip()
+        return_url = _safe_return_url(intent.get("return_url")) or q_return_url
+        intent_sig = str(intent.get("signature") or q_sig).strip()
+        if cfg["webhook_secret"] and intent_sig:
+            if not verify_aethel_intent_signature(
+                session_id, username, plan_id, amount, currency, expires_at, intent_sig, cfg["webhook_secret"]
+            ):
+                raise ApiError("Ödeme niyeti HMAC imzası doğrulanamadı.", 401)
+        remote_status = str(intent.get("status") or "pending").strip().lower()
+    else:
+        if not cfg["webhook_secret"]:
+            raise ApiError("Banka Aethel entegrasyon gizli anahtarı (AETHEL_WEBHOOK_SECRET) yapılandırılmamış.", 500)
+        if not verify_aethel_intent_signature(
+            session_id, q_username, q_plan_id, q_amount, q_currency, q_expires, q_sig, cfg["webhook_secret"]
+        ):
+            raise ApiError("Geçersiz veya kurcalanmış ödeme niyeti imzası.", 401)
+        username = q_username
+        plan_id = q_plan_id
+        plan_name = q_plan_name or plan_id
+        amount = round(float(q_amount), 2)
+        currency = q_currency
+        expires_at = q_expires
+        return_url = q_return_url
+        intent_sig = q_sig
+        remote_status = "pending"
+        verified_via = verified_via or "hmac_signature"
+
+    if amount <= 0:
+        raise ApiError("Geçersiz ödeme tutarı.", 400)
+
+    exp_dt = _parse_utc_iso(expires_at)
+    if exp_dt and datetime.now(timezone.utc) >= exp_dt:
+        raise ApiError("Bu ödeme oturumunun süresi dolmuştur.", 410)
+
+    return {
+        "session_id": session_id,
+        "aethel_username": username,
+        "plan_id": plan_id,
+        "plan_name": plan_name,
+        "amount": amount,
+        "currency": currency,
+        "expires_at": expires_at,
+        "return_url": return_url,
+        "signature": intent_sig,
+        "remote_status": remote_status,
+        "verified_via": verified_via,
+    }
+
+def build_aethel_webhook_headers(raw_body_bytes, secret, timestamp=None):
+    ts = str(timestamp if timestamp is not None else int(time.time()))
+    signed_msg = f"{ts}.".encode("utf-8") + raw_body_bytes
+    sig_hex = hmac.new(secret.encode("utf-8"), signed_msg, hashlib.sha256).hexdigest()
+    sig_header = f"sha256={sig_hex}"
+    return {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Aethel-Timestamp": ts,
+        "X-Aethel-Signature": sig_header,
+        "X-Bank-Timestamp": ts,
+        "X-Bank-Signature": sig_header,
+    }
+
+def send_aethel_webhook(checkout, event_type, reason=""):
+    cfg = get_aethel_config()
+    event_id = checkout.get("webhook_event_id") if checkout.get("webhook_event_type") == event_type and checkout.get("webhook_event_id") else ("evt_" + uuid.uuid4().hex[:16])
+
+    if not cfg["webhook_url"] or not cfg["webhook_secret"]:
+        return False, 0, "AETHEL_WEBHOOK_URL veya AETHEL_WEBHOOK_SECRET yapılandırılmamış.", event_id
+
+    status_map = {
+        "payment.succeeded": "completed",
+        "subscription.activated": "completed",
+        "payment.failed": "failed",
+        "checkout.canceled": "canceled",
+        "checkout.expired": "expired",
+    }
+    payload = {
+        "event_id": event_id,
+        "event": event_type,
+        "session_id": checkout["session_id"],
+        "username": checkout["aethel_username"],
+        "plan_id": checkout["plan_id"],
+        "amount": round(float(checkout["amount"]), 2),
+        "currency": checkout.get("currency", "TRY"),
+        "status": status_map.get(event_type, "failed"),
+        "auto_renew": (event_type == "payment.succeeded"),
+        "provider": "dekontika",
+    }
+    if event_type == "payment.succeeded":
+        payload["external_customer_id"] = checkout.get("payer_email", "")
+        payload["external_subscription_id"] = f"deksub_{checkout['session_id']}"
+        if checkout.get("dekont_no"):
+            payload["dekont_no"] = checkout["dekont_no"]
+    if reason:
+        payload["reason"] = str(reason)[:300]
+
+    raw_body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    last_code = 0
+    last_msg = ""
+    for attempt in range(3):
+        headers = build_aethel_webhook_headers(raw_body_bytes, cfg["webhook_secret"])
+        try:
+            resp = requests.post(
+                cfg["webhook_url"],
+                data=raw_body_bytes,
+                headers=headers,
+                timeout=cfg["timeout"],
+            )
+            last_code = resp.status_code
+            last_msg = (resp.text or "")[:300]
+            if 200 <= resp.status_code < 300:
+                return True, resp.status_code, last_msg, event_id
+            if resp.status_code < 500 and resp.status_code != 429:
+                return False, resp.status_code, last_msg, event_id
+        except requests.RequestException as exc:
+            last_msg = str(exc)[:300]
+        if attempt < 2:
+            time.sleep(0.35 * (attempt + 1))
+
+    return False, last_code, last_msg, event_id
+
+def dispatch_aethel_webhook_and_persist(session_id, event_type, reason=""):
+    db_snapshot = load_db()
+    chk = db_snapshot.get("aethel_checkouts", {}).get(session_id)
+    if not chk:
+        return False, 0, "Checkout kaydı bulunamadı."
+
+    ok, http_code, msg, event_id = send_aethel_webhook(chk, event_type, reason=reason)
+    with transaction() as db:
+        target = db.get("aethel_checkouts", {}).get(session_id)
+        if target:
+            target["webhook_event_id"] = event_id
+            target["webhook_event_type"] = event_type
+            target["webhook_status"] = "delivered" if ok else "failed"
+            target["webhook_http_code"] = http_code
+            target["webhook_response"] = msg
+            target["webhook_last_attempt"] = now_str()
+    return ok, http_code, msg
+
+def _public_checkout_view(chk):
+    return {
+        "session_id": chk.get("session_id"),
+        "aethel_username": chk.get("aethel_username"),
+        "plan_id": chk.get("plan_id"),
+        "plan_name": chk.get("plan_name"),
+        "amount": round(float(chk.get("amount", 0.0)), 2),
+        "currency": chk.get("currency", "TRY"),
+        "status": chk.get("status", "pending"),
+        "expires_at": chk.get("expires_at", ""),
+        "return_url": chk.get("return_url", ""),
+        "verified_via": chk.get("verified_via", ""),
+        "dekont_no": chk.get("dekont_no", ""),
+        "onay_id": chk.get("onay_id", ""),
+        "failure_reason": chk.get("failure_reason", ""),
+        "webhook_status": chk.get("webhook_status", "pending"),
+        "webhook_http_code": chk.get("webhook_http_code", 0),
+        "redirect_url": build_aethel_return_url(
+            chk.get("return_url", ""),
+            "success" if chk.get("status") == "completed" else ("canceled" if chk.get("status") == "canceled" else "failed"),
+            chk.get("session_id", ""),
+            chk.get("plan_id", ""),
+        ) if chk.get("status") in ("completed", "canceled", "failed", "expired") else "",
+    }
+
+@app.route("/checkout", methods=["GET"])
+def aethel_checkout_page():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(24)
+    initial_params = {
+        "session_id": request.args.get("session_id", ""),
+        "plan_id": request.args.get("plan_id", ""),
+        "plan_name": request.args.get("plan_name", ""),
+        "amount": request.args.get("amount", ""),
+        "currency": request.args.get("currency", "TRY"),
+        "username": request.args.get("username") or request.args.get("user") or "",
+        "sig": request.args.get("sig", ""),
+        "expires_at": request.args.get("expires_at", ""),
+        "return_url": request.args.get("return_url", ""),
+    }
+    return render_template("checkout.html", initial_params=initial_params, csrf_token=session["csrf"])
+
+@app.route("/api/aethel/checkout/init", methods=["POST"])
+def api_aethel_checkout_init():
+    params = body()
+    verified = fetch_and_verify_aethel_intent(params)
+    session_id = verified["session_id"]
+
+    with transaction() as db:
+        checkouts = db.setdefault("aethel_checkouts", {})
+        existing = checkouts.get(session_id)
+        if existing:
+            # Refresh return_url if newly provided and keep existing state
+            if verified["return_url"] and not existing.get("return_url"):
+                existing["return_url"] = verified["return_url"]
+            if verified.get("remote_status") == "completed" and existing.get("status") == "pending":
+                existing["status"] = "completed"
+            chk = existing
+        else:
+            initial_status = "completed" if verified.get("remote_status") == "completed" else "pending"
+            chk = {
+                "session_id": session_id,
+                "aethel_username": verified["aethel_username"],
+                "plan_id": verified["plan_id"],
+                "plan_name": verified["plan_name"],
+                "amount": verified["amount"],
+                "currency": verified["currency"],
+                "expires_at": verified["expires_at"],
+                "return_url": verified["return_url"],
+                "signature": verified["signature"],
+                "verified_via": verified["verified_via"],
+                "status": initial_status,
+                "payer_email": "",
+                "payment_method": "",
+                "dekont_no": "",
+                "onay_id": "",
+                "failure_reason": "",
+                "webhook_status": "pending",
+                "webhook_http_code": 0,
+                "created_at": now_str(),
+                "updated_at": now_str(),
+            }
+            checkouts[session_id] = chk
+
+        user_view = None
+        email = session.get("user_email")
+        if email and email in db["users"] and db["users"][email].get("durum") != "dondurulmus":
+            user_view = public_user(email, db["users"][email], db)
+
+    return jsonify(status="success", checkout=_public_checkout_view(chk), user=user_view, csrf=session.get("csrf", ""))
+
+@app.route("/api/aethel/checkout/pay", methods=["POST"])
+def api_aethel_checkout_pay():
+    data = body()
+    session_id = str(data.get("session_id") or "").strip()
+    method = str(data.get("method") or "balance").strip().lower()
+    if not session_id:
+        raise ApiError("Ödeme oturumu kimliği eksik.", 400)
+
+    trigger_webhook = False
+    fail_webhook_reason = ""
+    checkout_view = None
+    response_msg = ""
+    pending_3d = False
+
+    with transaction() as db:
+        chk = db.get("aethel_checkouts", {}).get(session_id)
+        if not chk:
+            # Allow seamless init + pay if full signed intent parameters were passed
+            if data.get("sig") or (get_aethel_config()["verify_intent_url"] and get_aethel_config()["bank_api_key"]):
+                verified = fetch_and_verify_aethel_intent(data)
+                chk = {
+                    "session_id": session_id,
+                    "aethel_username": verified["aethel_username"],
+                    "plan_id": verified["plan_id"],
+                    "plan_name": verified["plan_name"],
+                    "amount": verified["amount"],
+                    "currency": verified["currency"],
+                    "expires_at": verified["expires_at"],
+                    "return_url": verified["return_url"],
+                    "signature": verified["signature"],
+                    "verified_via": verified["verified_via"],
+                    "status": "pending",
+                    "payer_email": "",
+                    "payment_method": "",
+                    "dekont_no": "",
+                    "onay_id": "",
+                    "failure_reason": "",
+                    "webhook_status": "pending",
+                    "webhook_http_code": 0,
+                    "created_at": now_str(),
+                    "updated_at": now_str(),
+                }
+                db.setdefault("aethel_checkouts", {})[session_id] = chk
+            else:
+                raise ApiError("Ödeme oturumu bulunamadı veya doğrulanmadı.", 404)
+
+        if chk.get("status") == "completed":
+            if chk.get("webhook_status") != "delivered":
+                trigger_webhook = True
+            checkout_view = _public_checkout_view(chk)
+            response_msg = "Bu ödeme oturumu zaten tamamlanmış."
+        elif chk.get("status") in ("canceled", "expired"):
+            raise ApiError("Bu ödeme oturumu iptal edilmiş veya süresi dolmuştur.", 400)
+        else:
+            exp_dt = _parse_utc_iso(chk.get("expires_at"))
+            if exp_dt and datetime.now(timezone.utc) >= exp_dt:
+                chk["status"] = "expired"
+                chk["failure_reason"] = "Ödeme oturumu süresi doldu"
+                chk["updated_at"] = now_str()
+                raise ApiError("Bu ödeme oturumunun süresi dolmuştur.", 410)
+
+            tutar = round(float(chk["amount"]), 2)
+            plan_label = chk.get("plan_name") or chk.get("plan_id")
+
+            if method == "balance":
+                payer_email, payer = require_user(db)
+                if payer["bakiye"] < tutar:
+                    if data.get("fail_on_insufficient"):
+                        chk["status"] = "failed"
+                        chk["failure_reason"] = f"Yetersiz bakiye (Gereken: {tutar:.2f} TL)"
+                        chk["updated_at"] = now_str()
+                        fail_webhook_reason = chk["failure_reason"]
+                    else:
+                        raise ApiError(f"Bakiyeniz yetersiz! Gereken tutar: {tutar:.2f} {chk.get('currency', 'TRY')}", 402)
+                else:
+                    payer["bakiye"] = round(payer["bakiye"] - tutar, 2)
+                    distribute_kasa_profit(db, payer_email, tutar, f"Aethel Abonelik ({plan_label})")
+                    dekont_no = add_dekont(
+                        db, payer_email, "AETHEL_ABONELIK_ODEME", -tutar,
+                        f"Aethel Abonelik Ödemesi: {plan_label} (Oturum: {session_id})"
+                    )
+                    chk["status"] = "completed"
+                    chk["payer_email"] = payer_email
+                    chk["payment_method"] = "balance"
+                    chk["dekont_no"] = dekont_no
+                    chk["completed_at"] = now_str()
+                    chk["updated_at"] = now_str()
+                    trigger_webhook = True
+                    response_msg = f"Ödeme başarıyla tamamlandı! Dekont No: {dekont_no}"
+
+            elif method == "card":
+                kart_no = clean_card_number(data.get("kart_no"))
+                skt = str(data.get("skt", "")).strip()
+                cvv = str(data.get("cvv", "")).strip()
+                kart_email, kart_user = find_card_owner(db, kart_no, skt, cvv)
+                if not kart_user:
+                    raise ApiError("Kart bilgileri geçersiz. Lütfen Dekontika sanal kart bilgilerinizi kontrol edin.", 400)
+                if kart_user.get("durum") == "dondurulmus":
+                    raise ApiError("Bu kartın bağlı olduğu hesap bloke edilmiştir.", 403)
+                if kart_user["bakiye"] < tutar:
+                    if data.get("fail_on_insufficient"):
+                        chk["status"] = "failed"
+                        chk["failure_reason"] = f"Kart bakiyesi yetersiz (Gereken: {tutar:.2f} TL)"
+                        chk["updated_at"] = now_str()
+                        fail_webhook_reason = chk["failure_reason"]
+                    else:
+                        raise ApiError(f"Kart bakiyesi yetersiz! Gereken tutar: {tutar:.2f} {chk.get('currency', 'TRY')}", 402)
+                elif bool(kart_user.get("ucd_aktif", True)):
+                    sure_dk = int(db["ayarlar"].get("ucd_onay_suresi_dk", 10))
+                    onay_id = generate_3d_id()
+                    db["bekleyen_kart_onaylari"][onay_id] = {
+                        "onay_id": onay_id,
+                        "aethel_session_id": session_id,
+                        "tip": "aethel_checkout",
+                        "kart_sahibi": kart_email,
+                        "alici_email": "Aethel",
+                        "alici_ad": "Aethel",
+                        "urun_baslik": f"Aethel Abonelik: {plan_label}",
+                        "plan_id": chk["plan_id"],
+                        "plan_name": plan_label,
+                        "tutar": tutar,
+                        "indirim": 0.0,
+                        "olusturma_ts": time.time(),
+                        "bitis_ts": time.time() + (sure_dk * 60),
+                        "tarih": now_str(),
+                        "durum": "bekliyor",
+                    }
+                    chk["status"] = "3d_pending"
+                    chk["payer_email"] = kart_email
+                    chk["payment_method"] = "card_3d"
+                    chk["onay_id"] = onay_id
+                    chk["updated_at"] = now_str()
+                    pending_3d = True
+                    response_msg = f"3D Secure onayı bekleniyor ({sure_dk} dk). Kart sahibinin Dekontika panelinden onaylaması gerekiyor."
+                else:
+                    kart_user["bakiye"] = round(kart_user["bakiye"] - tutar, 2)
+                    distribute_kasa_profit(db, kart_email, tutar, f"Aethel Abonelik ({plan_label})")
+                    dekont_no = add_dekont(
+                        db, kart_email, "AETHEL_ABONELIK_ODEME", -tutar,
+                        f"Aethel Kart Ödemesi: {plan_label} (Oturum: {session_id})"
+                    )
+                    chk["status"] = "completed"
+                    chk["payer_email"] = kart_email
+                    chk["payment_method"] = "card_direct"
+                    chk["dekont_no"] = dekont_no
+                    chk["completed_at"] = now_str()
+                    chk["updated_at"] = now_str()
+                    trigger_webhook = True
+                    response_msg = f"Ödeme başarıyla tamamlandı! Dekont No: {dekont_no}"
+            else:
+                raise ApiError("Desteklenmeyen ödeme yöntemi.", 400)
+
+            checkout_view = _public_checkout_view(chk)
+
+    if fail_webhook_reason:
+        ok, code, msg = dispatch_aethel_webhook_and_persist(session_id, "payment.failed", reason=fail_webhook_reason)
+        db_after = load_db()
+        chk_after = db_after.get("aethel_checkouts", {}).get(session_id)
+        return jsonify(
+            status="failed",
+            message=fail_webhook_reason,
+            webhook_delivered=ok,
+            webhook_http_code=code,
+            checkout=_public_checkout_view(chk_after) if chk_after else checkout_view,
+        ), 402
+
+    if trigger_webhook:
+        ok, code, msg = dispatch_aethel_webhook_and_persist(session_id, "payment.succeeded")
+        db_after = load_db()
+        chk_after = db_after.get("aethel_checkouts", {}).get(session_id)
+        return jsonify(
+            status="success",
+            message=response_msg,
+            webhook_delivered=ok,
+            webhook_http_code=code,
+            checkout=_public_checkout_view(chk_after) if chk_after else checkout_view,
+        )
+
+    if pending_3d:
+        return jsonify(
+            status="3d_pending",
+            message=response_msg,
+            checkout=checkout_view,
+        )
+
+    return jsonify(status="success", message=response_msg, checkout=checkout_view)
+
+@app.route("/api/aethel/checkout/cancel", methods=["POST"])
+def api_aethel_checkout_cancel():
+    data = body()
+    session_id = str(data.get("session_id") or "").strip()
+    reason = str(data.get("reason") or "Kullanıcı ödemeyi iptal etti").strip()[:300]
+    event_type = str(data.get("event") or "checkout.canceled").strip().lower()
+    if event_type not in ("checkout.canceled", "payment.failed"):
+        event_type = "checkout.canceled"
+    if not session_id:
+        raise ApiError("Ödeme oturumu kimliği eksik.", 400)
+
+    with transaction() as db:
+        chk = db.get("aethel_checkouts", {}).get(session_id)
+        if not chk:
+            raise ApiError("Ödeme oturumu bulunamadı.", 404)
+        if chk.get("status") == "completed":
+            raise ApiError("Tamamlanmış bir ödeme iptal edilemez.", 400)
+        onay_id = chk.get("onay_id")
+        if onay_id and onay_id in db.get("bekleyen_kart_onaylari", {}):
+            del db["bekleyen_kart_onaylari"][onay_id]
+        chk["status"] = "failed" if event_type == "payment.failed" else "canceled"
+        chk["failure_reason"] = reason
+        chk["updated_at"] = now_str()
+
+    ok, code, _ = dispatch_aethel_webhook_and_persist(session_id, event_type, reason=reason)
+    db_after = load_db()
+    chk_after = db_after.get("aethel_checkouts", {}).get(session_id)
+    return jsonify(
+        status="success",
+        message="Ödeme işlemi sonlandırıldı ve Aethel bilgilendirildi.",
+        webhook_delivered=ok,
+        webhook_http_code=code,
+        checkout=_public_checkout_view(chk_after),
+    )
+
+@app.route("/api/aethel/checkout/status/<session_id>", methods=["GET"])
+def api_aethel_checkout_status(session_id):
+    with transaction() as db:
+        chk = db.get("aethel_checkouts", {}).get(session_id)
+        if not chk:
+            raise ApiError("Ödeme oturumu bulunamadı.", 404)
+        return jsonify(status="success", checkout=_public_checkout_view(chk))
+
+@app.route("/api/aethel/checkout/retry-webhook", methods=["POST"])
+def api_aethel_checkout_retry_webhook():
+    data = body()
+    session_id = str(data.get("session_id") or "").strip()
+    if not session_id:
+        raise ApiError("Ödeme oturumu kimliği eksik.", 400)
+    db = load_db()
+    chk = db.get("aethel_checkouts", {}).get(session_id)
+    if not chk:
+        raise ApiError("Ödeme oturumu bulunamadı.", 404)
+    if chk.get("status") == "completed":
+        evt = "payment.succeeded"
+    elif chk.get("status") == "canceled":
+        evt = "checkout.canceled"
+    elif chk.get("status") in ("failed", "expired"):
+        evt = "payment.failed"
+    else:
+        raise ApiError("Bekleyen ödeme için webhook tetiklenemez.", 400)
+
+    ok, code, msg = dispatch_aethel_webhook_and_persist(session_id, evt, reason=chk.get("failure_reason", ""))
+    db_after = load_db()
+    chk_after = db_after.get("aethel_checkouts", {}).get(session_id)
+    return jsonify(
+        status="success" if ok else "error",
+        webhook_delivered=ok,
+        webhook_http_code=code,
+        message="Webhook bildirimi başarıyla iletildi." if ok else f"Webhook iletimi başarısız: {msg}",
+        checkout=_public_checkout_view(chk_after),
+    ), (200 if ok else 502)
 
 # ---------------------------------------------------------------------------
 # ADMIN YÖNETİM ENDPOINTLERİ

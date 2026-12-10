@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="tr" data-bs-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dekontika Checkout — Güvenli Aethel Ödeme</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css">
+    <style>
+        :root {
+            --bg-deep: #070b14;
+            --bg-surface: rgba(15, 23, 42, 0.84);
+            --border-subtle: rgba(255, 255, 255, 0.09);
+            --accent-primary: #3b82f6;
+            --accent-indigo: #6366f1;
+            --accent-emerald: #10b981;
+            --text-main: #f8fafc;
+            --text-dim: #94a3b8;
+        }
+        body {
+            background-color: var(--bg-deep);
+            background-image:
+                radial-gradient(circle at 12% 18%, rgba(59, 130, 246, 0.14) 0%, transparent 42%),
+                radial-gradient(circle at 88% 82%, rgba(99, 102, 241, 0.12) 0%, transparent 42%),
+                radial-gradient(circle at 50% 50%, rgba(16, 185, 129, 0.05) 0%, transparent 60%);
+            background-attachment: fixed;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            color: var(--text-main);
+            min-height: 100vh;
+        }
+        .mono { font-family: 'JetBrains Mono', monospace; }
+        .card {
+            background: var(--bg-surface) !important;
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+            border: 1px solid var(--border-subtle) !important;
+            border-radius: 20px !important;
+            box-shadow: 0 20px 50px -15px rgba(0, 0, 0, 0.65);
+        }
+        .form-control {
+            background-color: rgba(9, 13, 24, 0.8) !important;
+            border: 1px solid rgba(255, 255, 255, 0.12) !important;
+            border-radius: 12px !important;
+            color: #fff !important;
+            padding: 0.65rem 0.9rem;
+        }
+        .form-control:focus {
+            border-color: var(--accent-primary) !important;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22) !important;
+        }
+        .btn-primary {
+            background: linear-gradient(135deg, #3b82f6 0%, #4f46e5 100%);
+            border: none;
+            border-radius: 12px;
+            font-weight: 600;
+            box-shadow: 0 6px 18px rgba(59, 130, 246, 0.32);
+        }
+        .btn-success {
+            background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+            border: none;
+            border-radius: 12px;
+            font-weight: 600;
+        }
+        .nav-pills .nav-link {
+            color: var(--text-dim);
+            border-radius: 11px;
+            font-weight: 600;
+            font-size: 0.88rem;
+        }
+        .nav-pills .nav-link.active {
+            background: rgba(59, 130, 246, 0.2);
+            color: #93c5fd;
+            border: 1px solid rgba(59, 130, 246, 0.4);
+        }
+        .summary-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0.55rem 0;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+            font-size: 0.9rem;
+        }
+        .summary-row:last-child { border-bottom: none; }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body class="d-flex flex-column justify-content-center py-4 px-3">
+    <div class="container" style="max-width: 920px;">
+        <div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+            <div class="d-flex align-items-center gap-2">
+                <div class="rounded-3 d-flex align-items-center justify-content-center" style="width:40px;height:40px;background:linear-gradient(135deg,#3b82f6,#6366f1);">
+                    <i class="bi bi-bank2 fs-5 text-white"></i>
+                </div>
+                <div>
+                    <div class="fw-bold fs-5 lh-sm">DEKONTİKA <span class="text-primary">PAY</span></div>
+                    <div class="text-secondary small">Aethel Güvenli Abonelik Ödeme Geçidi</div>
+                </div>
+            </div>
+            <div class="d-flex align-items-center gap-2">
+                <span class="badge rounded-pill bg-success-subtle text-success border border-success-subtle px-3 py-2">
+                    <i class="bi bi-shield-lock-fill me-1"></i>HMAC-SHA256 Doğrulamalı
+                </span>
+                <a href="/" target="_blank" class="btn btn-sm btn-outline-light rounded-3">
+                    <i class="bi bi-box-arrow-up-right me-1"></i>Banka Paneli
+                </a>
+            </div>
+        </div>
+
+        <!-- LOADING STATE -->
+        <div id="state-loading" class="card p-5 text-center">
+            <div class="spinner-border text-primary mx-auto mb-3" role="status"></div>
+            <h5 class="fw-semibold mb-1">Ödeme Oturumu Doğrulanıyor</h5>
+            <p class="text-secondary small mb-0">Aethel sunucusu ve HMAC-SHA256 imzası kontrol ediliyor...</p>
+        </div>
+
+        <!-- ERROR STATE -->
+        <div id="state-error" class="card p-4 p-md-5 text-center hidden">
+            <div class="text-danger mb-3"><i class="bi bi-exclamation-octagon-fill" style="font-size:3rem;"></i></div>
+            <h4 class="fw-bold mb-2">Ödeme Oturumu Doğrulanamadı</h4>
+            <p id="error-message" class="text-secondary mb-4"></p>
+            <div class="d-flex justify-content-center gap-2">
+                <a id="error-return-btn" href="/" class="btn btn-outline-light px-4">Aethel'e Geri Dön</a>
+            </div>
+        </div>
+
+        <!-- MAIN CHECKOUT STATE -->
+        <div id="state-main" class="row g-4 hidden">
+            <!-- Order Summary -->
+            <div class="col-lg-5">
+                <div class="card p-4 h-100 d-flex flex-column justify-content-between">
+                    <div>
+                        <div class="d-flex justify-content-between align-items-center mb-3">
+                            <span class="text-uppercase text-secondary fw-semibold" style="font-size:0.75rem;letter-spacing:0.6px;">Sipariş Özeti</span>
+                            <span id="verified-badge" class="badge bg-primary-subtle text-primary border border-primary-subtle">Doğrulandı</span>
+                        </div>
+
+                        <div class="p-3 rounded-4 mb-3" style="background:rgba(59,130,246,0.08);border:1px solid rgba(59,130,246,0.2);">
+                            <div class="small text-secondary mb-1">Ödenecek Tutar</div>
+                            <div class="fs-2 fw-bold mono text-white" id="sum-amount">-</div>
+                        </div>
+
+                        <div class="summary-row">
+                            <span class="text-secondary">Üye İşyeri</span>
+                            <span class="fw-semibold">Aethel Platform</span>
+                        </div>
+                        <div class="summary-row">
+                            <span class="text-secondary">Abonelik Planı</span>
+                            <span class="fw-semibold text-info" id="sum-plan">-</span>
+                        </div>
+                        <div class="summary-row">
+                            <span class="text-secondary">Aethel Kullanıcı</span>
+                            <span class="mono small" id="sum-username">-</span>
+                        </div>
+                        <div class="summary-row">
+                            <span class="text-secondary">Oturum ID</span>
+                            <span class="mono small text-secondary" id="sum-session">-</span>
+                        </div>
+                        <div class="summary-row">
+                            <span class="text-secondary">Son Geçerlilik</span>
+                            <span class="mono small text-secondary" id="sum-expires">-</span>
+                        </div>
+                    </div>
+
+                    <div class="pt-3 mt-3 border-top border-secondary-subtle">
+                        <button type="button" id="btn-cancel-checkout" class="btn btn-outline-danger w-100 btn-sm py-2">
+                            <i class="bi bi-x-circle me-1"></i>Ödemeyi İptal Et ve Aethel'e Dön
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Payment Panel -->
+            <div class="col-lg-7">
+                <div class="card p-4 h-100">
+                    <!-- Active Pay Form -->
+                    <div id="panel-pay">
+                        <ul class="nav nav-pills nav-fill gap-2 mb-4" id="payTabs" role="tablist">
+                            <li class="nav-item" role="presentation">
+                                <button class="nav-link active" id="tab-balance-btn" data-bs-toggle="pill" data-bs-target="#tab-balance" type="button">
+                                    <i class="bi bi-wallet2 me-1"></i>Dekontika Hesap Bakiyesi
+                                </button>
+                            </li>
+                            <li class="nav-item" role="presentation">
+                                <button class="nav-link" id="tab-card-btn" data-bs-toggle="pill" data-bs-target="#tab-card" type="button">
+                                    <i class="bi bi-credit-card-2-front me-1"></i>Dekontika Sanal Kart
+                                </button>
+                            </li>
+                        </ul>
+
+                        <div id="pay-alert" class="alert alert-danger py-2 px-3 small hidden" role="alert"></div>
+
+                        <div class="tab-content">
+                            <!-- Balance Tab -->
+                            <div class="tab-pane fade show active" id="tab-balance">
+                                <div id="balance-logged-out" class="hidden">
+                                    <p class="small text-secondary mb-3">Dekontika hesap bakiyenizle tek tıkla ödeme yapmak için giriş yapın:</p>
+                                    <form id="inline-login-form" class="space-y-3">
+                                        <div class="mb-3">
+                                            <label class="form-label small text-secondary">E-posta veya Kullanıcı</label>
+                                            <input type="text" id="login-email" class="form-control" placeholder="ornek@dekontika.com" required>
+                                        </div>
+                                        <div class="mb-3">
+                                            <label class="form-label small text-secondary">Parola</label>
+                                            <input type="password" id="login-password" class="form-control" placeholder="••••••" required>
+                                        </div>
+                                        <button type="submit" id="btn-inline-login" class="btn btn-primary w-100 py-2">
+                                            <i class="bi bi-box-arrow-in-right me-1"></i>Giriş Yap ve Devam Et
+                                        </button>
+                                    </form>
+                                </div>
+
+                                <div id="balance-logged-in" class="hidden">
+                                    <div class="p-3 rounded-4 mb-3" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);">
+                                        <div class="d-flex justify-content-between align-items-center mb-1">
+                                            <span class="fw-semibold" id="user-name-label">-</span>
+                                            <span class="badge bg-secondary-subtle text-light mono" id="user-email-label">-</span>
+                                        </div>
+                                        <div class="small text-secondary mono mb-2" id="user-iban-label">-</div>
+                                        <div class="d-flex justify-content-between align-items-center pt-2 border-top border-secondary-subtle">
+                                            <span class="small text-secondary">Kullanılabilir Bakiye</span>
+                                            <span class="fs-5 fw-bold text-success mono" id="user-balance-label">0.00 TL</span>
+                                        </div>
+                                    </div>
+                                    <button type="button" id="btn-pay-balance" class="btn btn-success w-100 py-2.5">
+                                        <i class="bi bi-check2-circle me-1"></i>Bakiyem ile Ödemeyi Onayla
+                                    </button>
+                                </div>
+                            </div>
+
+                            <!-- Card Tab -->
+                            <div class="tab-pane fade" id="tab-card">
+                                <p class="small text-secondary mb-3">Dekontika sanal kart bilgilerinizi girin. Kartınızda 3D Secure açıksa onay havuzunuza bildirim düşecektir.</p>
+                                <form id="card-pay-form">
+                                    <div class="mb-3">
+                                        <label class="form-label small text-secondary">Kart Numarası</label>
+                                        <input type="text" id="card-no" class="form-control mono" placeholder="4444 0000 0000 0000" maxlength="19" required>
+                                    </div>
+                                    <div class="row g-2 mb-3">
+                                        <div class="col-6">
+                                            <label class="form-label small text-secondary">SKT (AA/YY)</label>
+                                            <input type="text" id="card-skt" class="form-control mono" placeholder="12/28" maxlength="5" required>
+                                        </div>
+                                        <div class="col-6">
+                                            <label class="form-label small text-secondary">CVV</label>
+                                            <input type="text" id="card-cvv" class="form-control mono" placeholder="123" maxlength="4" required>
+                                        </div>
+                                    </div>
+                                    <button type="submit" id="btn-pay-card" class="btn btn-primary w-100 py-2.5">
+                                        <i class="bi bi-lock-fill me-1"></i>Sanal Kart ile Öde
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 3D Secure Pending Panel -->
+                    <div id="panel-3d" class="text-center py-4 hidden">
+                        <div class="spinner-grow text-warning mb-3" role="status"></div>
+                        <h5 class="fw-bold mb-2">3D Secure Onayı Bekleniyor</h5>
+                        <p class="small text-secondary mb-3">
+                            İşlem Onay No: <span class="mono text-warning fw-semibold" id="pending-3d-id">-</span><br>
+                            Lütfen Dekontika Banka Panelinizdeki <strong>3D Secure Onay Havuzu</strong> üzerinden işlemi onaylayın veya reddedin.
+                        </p>
+                        <div class="d-flex justify-content-center gap-2 flex-wrap">
+                            <a href="/" target="_blank" class="btn btn-warning btn-sm px-3 fw-semibold">
+                                <i class="bi bi-shield-check me-1"></i>Dekontika 3D Onay Panelini Aç
+                            </a>
+                            <button type="button" id="btn-refresh-3d" class="btn btn-outline-light btn-sm px-3">Durumu Yenile</button>
+                        </div>
+                    </div>
+
+                    <!-- Result Panel (Success / Failed / Canceled) -->
+                    <div id="panel-result" class="text-center py-4 hidden">
+                        <div id="result-icon" class="mb-3"></div>
+                        <h4 id="result-title" class="fw-bold mb-2"></h4>
+                        <p id="result-desc" class="small text-secondary mb-3"></p>
+                        <div id="result-meta" class="p-3 rounded-4 mb-3 text-start small mono hidden" style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);"></div>
+                        <div class="d-flex justify-content-center gap-2 flex-wrap">
+                            <a id="result-return-link" href="/" class="btn btn-primary px-4">
+                                <i class="bi bi-arrow-left-circle me-1"></i>Aethel'e Dön
+                            </a>
+                            <button type="button" id="btn-retry-webhook" class="btn btn-outline-warning hidden">
+                                <i class="bi bi-arrow-repeat me-1"></i>Webhook Bildirimini Tekrar Gönder
+                            </button>
+                        </div>
+                        <div id="redirect-countdown" class="small text-secondary mt-3 hidden"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    <script>
+        const INITIAL_PARAMS = {{ initial_params | tojson }};
+        let csrfToken = {{ csrf_token | tojson }};
+        let currentCheckout = null;
+        let currentUser = null;
+        let pollTimer = null;
+
+        function el(id) { return document.getElementById(id); }
+
+        function showErrorState(msg) {
+            el("state-loading").classList.add("hidden");
+            el("state-main").classList.add("hidden");
+            el("state-error").classList.remove("hidden");
+            el("error-message").innerText = msg || "Geçersiz ödeme oturumu.";
+            if (INITIAL_PARAMS.return_url && /^https?:\/\//i.test(INITIAL_PARAMS.return_url)) {
+                el("error-return-btn").href = INITIAL_PARAMS.return_url;
+            }
+        }
+
+        function showPayAlert(msg) {
+            const box = el("pay-alert");
+            if (!msg) {
+                box.classList.add("hidden");
+                box.innerText = "";
+                return;
+            }
+            box.innerText = msg;
+            box.classList.remove("hidden");
+        }
+
+        async function postJSON(url, payload) {
+            const res = await fetch(url, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": csrfToken || ""
+                },
+                body: JSON.stringify(payload || {})
+            });
+            const data = await res.json().catch(() => ({}));
+            if (data.csrf) csrfToken = data.csrf;
+            return { res, data };
+        }
+
+        function renderUserPanel() {
+            if (currentUser) {
+                el("balance-logged-out").classList.add("hidden");
+                el("balance-logged-in").classList.remove("hidden");
+                el("user-name-label").innerText = currentUser.ad_soyad || currentUser.email;
+                el("user-email-label").innerText = currentUser.email;
+                el("user-iban-label").innerText = currentUser.iban || "-";
+                el("user-balance-label").innerText = `${Number(currentUser.bakiye || 0).toFixed(2)} TL`;
+            } else {
+                el("balance-logged-out").classList.remove("hidden");
+                el("balance-logged-in").classList.add("hidden");
+            }
+        }
+
+        function renderCheckoutState(chk) {
+            currentCheckout = chk;
+            el("state-loading").classList.add("hidden");
+            el("state-error").classList.add("hidden");
+            el("state-main").classList.remove("hidden");
+
+            el("sum-amount").innerText = `${Number(chk.amount || 0).toFixed(2)} ${chk.currency || "TRY"}`;
+            el("sum-plan").innerText = `${chk.plan_name || chk.plan_id} (${chk.plan_id})`;
+            el("sum-username").innerText = chk.aethel_username || "-";
+            el("sum-session").innerText = chk.session_id || "-";
+            el("sum-expires").innerText = chk.expires_at ? chk.expires_at.slice(0, 19).replace("T", " ") + " UTC" : "-";
+            el("verified-badge").innerText = chk.verified_via === "verify_intent_api" ? "Sunucu Doğrulamalı" : "HMAC İmzalı";
+
+            el("panel-pay").classList.add("hidden");
+            el("panel-3d").classList.add("hidden");
+            el("panel-result").classList.add("hidden");
+
+            if (chk.status === "pending") {
+                el("panel-pay").classList.remove("hidden");
+                el("btn-cancel-checkout").classList.remove("hidden");
+                stopPolling();
+            } else if (chk.status === "3d_pending") {
+                el("panel-3d").classList.remove("hidden");
+                el("pending-3d-id").innerText = chk.onay_id || "-";
+                el("btn-cancel-checkout").classList.remove("hidden");
+                startPolling();
+            } else {
+                stopPolling();
+                el("btn-cancel-checkout").classList.add("hidden");
+                el("panel-result").classList.remove("hidden");
+                const isOk = chk.status === "completed";
+                const isCanceled = chk.status === "canceled";
+                el("result-icon").innerHTML = isOk
+                    ? '<i class="bi bi-check-circle-fill text-success" style="font-size:3rem;"></i>'
+                    : (isCanceled
+                        ? '<i class="bi bi-slash-circle-fill text-warning" style="font-size:3rem;"></i>'
+                        : '<i class="bi bi-x-circle-fill text-danger" style="font-size:3rem;"></i>');
+                el("result-title").innerText = isOk
+                    ? "Ödeme Başarıyla Tamamlandı"
+                    : (isCanceled ? "Ödeme İptal Edildi" : "Ödeme Tamamlanamadı");
+                el("result-desc").innerText = isOk
+                    ? "Dekontika ödemeniz onaylandı ve Aethel abonelik aktivasyonu için imzalı webhook bildirimi gönderildi."
+                    : (chk.failure_reason || "Ödeme işlemi sonlandırıldı.");
+
+                const metaLines = [];
+                if (chk.dekont_no) metaLines.push(`Dekont No: ${chk.dekont_no}`);
+                metaLines.push(`Durum: ${chk.status}`);
+                metaLines.push(`Webhook Bildirimi: ${chk.webhook_status} (HTTP ${chk.webhook_http_code || 0})`);
+                el("result-meta").innerText = metaLines.join("\n");
+                el("result-meta").classList.remove("hidden");
+
+                if (chk.webhook_status !== "delivered") {
+                    el("btn-retry-webhook").classList.remove("hidden");
+                } else {
+                    el("btn-retry-webhook").classList.add("hidden");
+                }
+
+                if (chk.redirect_url) {
+                    el("result-return-link").href = chk.redirect_url;
+                    el("result-return-link").classList.remove("hidden");
+                    if (isOk && chk.webhook_status === "delivered") {
+                        startRedirectCountdown(chk.redirect_url);
+                    }
+                }
+            }
+        }
+
+        function startRedirectCountdown(url) {
+            let sec = 3;
+            const cd = el("redirect-countdown");
+            cd.classList.remove("hidden");
+            cd.innerText = `${sec} saniye içinde Aethel'e yönlendiriliyorsunuz...`;
+            const t = setInterval(() => {
+                sec -= 1;
+                if (sec <= 0) {
+                    clearInterval(t);
+                    window.location.href = url;
+                } else {
+                    cd.innerText = `${sec} saniye içinde Aethel'e yönlendiriliyorsunuz...`;
+                }
+            }, 1000);
+        }
+
+        function stopPolling() {
+            if (pollTimer) {
+                clearInterval(pollTimer);
+                pollTimer = null;
+            }
+        }
+
+        async function refreshStatus() {
+            if (!currentCheckout || !currentCheckout.session_id) return;
+            try {
+                const res = await fetch(`/api/aethel/checkout/status/${encodeURIComponent(currentCheckout.session_id)}?t=${Date.now()}`, { cache: "no-store" });
+                const data = await res.json();
+                if (res.ok && data.checkout) {
+                    renderCheckoutState(data.checkout);
+                }
+            } catch (_) {}
+        }
+
+        function startPolling() {
+            if (pollTimer) return;
+            pollTimer = setInterval(refreshStatus, 2500);
+        }
+
+        async function initCheckout() {
+            if (!INITIAL_PARAMS.session_id) {
+                return showErrorState("URL üzerinde ödeme oturumu (session_id) bilgisi bulunamadı.");
+            }
+            try {
+                const { res, data } = await postJSON("/api/aethel/checkout/init", INITIAL_PARAMS);
+                if (!res.ok || data.status !== "success" || !data.checkout) {
+                    return showErrorState(data.message || "Ödeme oturumu doğrulanamadı.");
+                }
+                currentUser = data.user || null;
+                renderUserPanel();
+                renderCheckoutState(data.checkout);
+            } catch (e) {
+                showErrorState("Sunucu bağlantı hatası: " + e.message);
+            }
+        }
+
+        el("inline-login-form").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            showPayAlert("");
+            const btn = el("btn-inline-login");
+            btn.disabled = true;
+            try {
+                const { res, data } = await postJSON("/api/login", {
+                    email: el("login-email").value.trim(),
+                    password: el("login-password").value
+                });
+                if (!res.ok || data.status !== "success") {
+                    return showPayAlert(data.message || "Giriş başarısız.");
+                }
+                await initCheckout();
+            } finally {
+                btn.disabled = false;
+            }
+        });
+
+        el("btn-pay-balance").addEventListener("click", async () => {
+            if (!currentCheckout) return;
+            showPayAlert("");
+            const btn = el("btn-pay-balance");
+            btn.disabled = true;
+            try {
+                const { res, data } = await postJSON("/api/aethel/checkout/pay", {
+                    session_id: currentCheckout.session_id,
+                    method: "balance"
+                });
+                if (data.checkout) renderCheckoutState(data.checkout);
+                if (!res.ok) {
+                    showPayAlert(data.message || "Ödeme gerçekleştirilemedi.");
+                }
+            } finally {
+                btn.disabled = false;
+            }
+        });
+
+        el("card-pay-form").addEventListener("submit", async (e) => {
+            e.preventDefault();
+            if (!currentCheckout) return;
+            showPayAlert("");
+            const btn = el("btn-pay-card");
+            btn.disabled = true;
+            try {
+                const { res, data } = await postJSON("/api/aethel/checkout/pay", {
+                    session_id: currentCheckout.session_id,
+                    method: "card",
+                    kart_no: el("card-no").value.trim(),
+                    skt: el("card-skt").value.trim(),
+                    cvv: el("card-cvv").value.trim()
+                });
+                if (data.checkout) renderCheckoutState(data.checkout);
+                if (!res.ok) {
+                    showPayAlert(data.message || "Kart ödemesi gerçekleştirilemedi.");
+                }
+            } finally {
+                btn.disabled = false;
+            }
+        });
+
+        el("btn-cancel-checkout").addEventListener("click", async () => {
+            if (!currentCheckout) return;
+            const btn = el("btn-cancel-checkout");
+            btn.disabled = true;
+            try {
+                const { data } = await postJSON("/api/aethel/checkout/cancel", {
+                    session_id: currentCheckout.session_id,
+                    reason: "Kullanıcı Dekontika ödeme ekranında işlemi iptal etti"
+                });
+                if (data.checkout) renderCheckoutState(data.checkout);
+            } finally {
+                btn.disabled = false;
+            }
+        });
+
+        el("btn-refresh-3d").addEventListener("click", refreshStatus);
+
+        el("btn-retry-webhook").addEventListener("click", async () => {
+            if (!currentCheckout) return;
+            const btn = el("btn-retry-webhook");
+            btn.disabled = true;
+            try {
+                const { data } = await postJSON("/api/aethel/checkout/retry-webhook", {
+                    session_id: currentCheckout.session_id
+                });
+                if (data.checkout) renderCheckoutState(data.checkout);
+            } finally {
+                btn.disabled = false;
+            }
+        });
+
+        initCheckout();
+    </script>
+</body>
+</html>
