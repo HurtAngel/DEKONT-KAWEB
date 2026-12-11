@@ -13,7 +13,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 try:
     from dotenv import load_dotenv
@@ -26,6 +26,11 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
+
+try:
+    import psycopg2
+except ImportError:
+    psycopg2 = None
 
 import matplotlib
 matplotlib.use('Agg')
@@ -43,8 +48,135 @@ DB_FILE = os.getenv("DB_FILE", "bank_db.json")
 LOCK_FILE = DB_FILE + ".lock"
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 BACKUP_MIN_INTERVAL = int(os.getenv("BACKUP_MIN_INTERVAL", "300"))
+DATABASE_URL = (os.getenv("DATABASE_URL") or os.getenv("NEON_DATABASE_URL") or "").strip()
 MONGO_URI = os.getenv("MONGO_URI")
 mongo_collection = None
+_pg_initialized = False
+_pg_effective_dsn = None
+
+def _get_database_url():
+    return (os.getenv("DATABASE_URL") or os.getenv("NEON_DATABASE_URL") or DATABASE_URL or "").strip()
+
+def _strip_channel_binding(dsn):
+    try:
+        p = urlparse(dsn or "")
+        qs = parse_qs(p.query, keep_blank_values=True)
+        if "channel_binding" not in qs:
+            return dsn
+        qs.pop("channel_binding", None)
+        return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(qs, doseq=True), p.fragment))
+    except Exception:
+        return dsn
+
+def _ensure_pg_schema(conn):
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS dekontika_collections (
+                collection TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+    conn.commit()
+
+def get_pg_conn(retries=2):
+    global _pg_initialized, _pg_effective_dsn
+    raw_url = _get_database_url()
+    if not raw_url or psycopg2 is None:
+        return None
+    dsn = _pg_effective_dsn or raw_url
+    for attempt in range(retries + 1):
+        try:
+            conn = psycopg2.connect(dsn, connect_timeout=10)
+            _pg_effective_dsn = dsn
+            if not _pg_initialized:
+                _ensure_pg_schema(conn)
+                _pg_initialized = True
+            return conn
+        except Exception as exc:
+            err_low = str(exc).lower()
+            stripped = _strip_channel_binding(dsn)
+            if stripped != dsn and ("channel_binding" in err_low or "channel binding" in err_low or "scram" in err_low):
+                try:
+                    conn = psycopg2.connect(stripped, connect_timeout=10)
+                    _pg_effective_dsn = stripped
+                    dsn = stripped
+                    if not _pg_initialized:
+                        _ensure_pg_schema(conn)
+                        _pg_initialized = True
+                    return conn
+                except Exception as exc2:
+                    print(f"Neon PG baglanti hatasi ({attempt + 1}): {exc2}")
+            else:
+                print(f"Neon PG baglanti hatasi ({attempt + 1}): {exc}")
+            if attempt < retries:
+                time.sleep(0.5)
+    return None
+
+def pg_load():
+    if not _get_database_url() or psycopg2 is None:
+        return "disabled", None
+    conn = get_pg_conn(retries=2)
+    if not conn:
+        return "error", None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT collection, data FROM dekontika_collections;")
+            rows = cur.fetchall()
+        if not rows:
+            return "empty", None
+        db = {}
+        for col, raw in rows:
+            try:
+                db[col] = json.loads(raw)
+            except Exception as exc:
+                print(f"Neon PG koleksiyon parse hatasi ({col}): {exc}")
+                return "error", None
+        return "ok", db
+    except Exception as exc:
+        print(f"Neon PG okuma hatasi: {exc}")
+        return "error", None
+    finally:
+        conn.close()
+
+def pg_save(data):
+    if not _get_database_url() or psycopg2 is None:
+        return False
+    conn = get_pg_conn(retries=1)
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            for col, val in data.items():
+                payload_str = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+                cur.execute(
+                    """
+                    INSERT INTO dekontika_collections (collection, data, updated_at)
+                    VALUES (%s, %s, CURRENT_TIMESTAMP)
+                    ON CONFLICT (collection) DO UPDATE SET
+                        data = EXCLUDED.data,
+                        updated_at = CURRENT_TIMESTAMP;
+                    """,
+                    (str(col), payload_str),
+                )
+        conn.commit()
+        return True
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"Neon PG yazma hatasi: {exc}")
+        return False
+    finally:
+        conn.close()
+
+def active_db_backend():
+    if _get_database_url() and psycopg2 is not None:
+        return "neon_postgres"
+    if mongo_collection is not None:
+        return "mongodb"
+    return "local_json"
 
 if MONGO_URI:
     try:
@@ -88,6 +220,7 @@ MAX_TUTAR = 10_000_000.0
 MAX_BEKLEYEN_TALEP = 10
 MAX_AKTIF_KREDI = 3
 MAX_DEKONT = 5000
+MAX_KREDI_GECMISI = 2000
 KISITLI_GUNLUK_HAVALE = 500.0
 MAX_SELFIE_BYTES = 500_000
 MAX_KOD_YUKLEME = 1000
@@ -99,6 +232,7 @@ DEFAULT_AYARLAR = {
     "havale_sinir": 100.0,
     "kisitli_gunluk_havale": 500.0,
     "kredi_faiz": 0.05,
+    "kredi_oto_onay_aylik_limit": 0.0,
     "gecikme_cezasi": 50.0,
     "kredi_gecikme_ceza_orani": 0.02,
     "gecikme_kredi_notu_ceza": 50,
@@ -187,7 +321,7 @@ _thread_lock = threading.Lock()
 def db_lock():
     with _thread_lock:
         fh = None
-        if fcntl and mongo_collection is None:
+        if fcntl and active_db_backend() == "local_json":
             try:
                 fh = open(LOCK_FILE, "a+")
                 fcntl.flock(fh, fcntl.LOCK_EX)
@@ -297,6 +431,7 @@ def new_user(db, ad_soyad, password, *, admin=False, bakiye=0.0, referans_eden=N
         "temsilci_kazanc": 0.0,
         "selfie": None,
         "krediler": [],
+        "aylik_kredi_toplam": {},
         "satinalinan_epinler": [],
     }
 
@@ -314,6 +449,7 @@ def default_db():
         "harici_odemeler": {},
         "aethel_checkouts": {},
         "dekontlar": [],
+        "kredi_gecmisi": [],
         "epin_urunler": {},
         "ayarlar": dict(DEFAULT_AYARLAR),
     }
@@ -376,43 +512,87 @@ def distribute_kasa_profit(db, kaynak_email, kar_tutari, islem_adi):
             return
     db["kasa"] = round(db["kasa"] + kar_tutari, 2)
 
-def apply_single_loan_penalty(db, email, u, k):
-    """Tek bir krediye gecikme cezası ve kredi notu düşümü uygular."""
-    ceza_orani = float(db["ayarlar"].get("kredi_gecikme_ceza_orani", 0.02))
-    not_cezasi = int(db["ayarlar"].get("gecikme_kredi_notu_ceza", 50))
-    ceza_tutari = round(k["kalan_borc"] * ceza_orani, 2)
+def apply_single_loan_penalty(db, email, u, k, custom_ceza_tutari=None, custom_not_cezasi=None, aciklama=None):
+    """Tek bir krediye yönetici tarafından manuel ceza ve/veya kredi puanı düşümü uygular."""
+    if custom_ceza_tutari is not None and str(custom_ceza_tutari).strip() != "":
+        try:
+            ceza_tutari = max(0.0, round(float(str(custom_ceza_tutari).replace(",", ".")), 2))
+        except ValueError:
+            raise ApiError("Geçerli bir ceza tutarı girin.")
+    else:
+        ceza_orani = float(db["ayarlar"].get("kredi_gecikme_ceza_orani", 0.02))
+        ceza_tutari = round(float(k.get("kalan_borc", 0.0)) * ceza_orani, 2)
+
+    if custom_not_cezasi is not None and str(custom_not_cezasi).strip() != "":
+        try:
+            not_cezasi = max(0, int(float(str(custom_not_cezasi).replace(",", "."))))
+        except ValueError:
+            raise ApiError("Geçerli bir kredi puanı düşümü girin.")
+    else:
+        not_cezasi = max(0, int(db["ayarlar"].get("gecikme_kredi_notu_ceza", 50)))
+
+    if ceza_tutari <= 0 and not_cezasi <= 0:
+        raise ApiError("Ceza tutarı veya kredi puanı düşümünden en az biri 0'dan büyük olmalıdır.")
+
     if ceza_tutari > 0:
-        k["kalan_borc"] = round(k["kalan_borc"] + ceza_tutari, 2)
-        k["toplam_borc"] = round(k.get("toplam_borc", k["kalan_borc"]) + ceza_tutari, 2)
+        k["kalan_borc"] = round(float(k.get("kalan_borc", 0.0)) + ceza_tutari, 2)
+        k["toplam_borc"] = round(float(k.get("toplam_borc", k["kalan_borc"])) + ceza_tutari, 2)
         kalan_h = max(1, int(k.get("kalan_hafta", 1)))
         k["haftalik_taksit"] = round(k["kalan_borc"] / kalan_h, 2)
-        k["gecikme_sayisi"] = int(k.get("gecikme_sayisi", 0)) + 1
-        k["sonraki_taksit_ts"] = time.time() + (7 * 86400)
+        k["toplam_ceza"] = round(float(k.get("toplam_ceza", 0.0)) + ceza_tutari, 2)
+
+    k["gecikme_sayisi"] = int(k.get("gecikme_sayisi", 0)) + 1
+
+    if not_cezasi > 0:
         u["kredi_notu"] = max(0, int(u.get("kredi_notu", 1000)) - not_cezasi)
-        add_dekont(
-            db, email, "KREDI_GECIKME_CEZASI", -ceza_tutari,
-            f"Kredi ({k['kredi_id']}) gecikme cezası (+%{round(ceza_orani*100, 1)})"
-        )
-        return True
-    return False
 
-def process_overdue_loans(db, force_all=False):
-    """Haftalık kredi taksiti gecikenlere (muaf değilse) otomatik ceza ve kredi notu düşümü uygular."""
-    now_ts = time.time()
-    etkilenen = 0
+    detay_parts = [f"Kredi ({k['kredi_id']}) manuel ceza"]
+    if ceza_tutari > 0:
+        detay_parts.append(f"+{ceza_tutari:.2f} TL borç")
+    if not_cezasi > 0:
+        detay_parts.append(f"-{not_cezasi} kredi puanı")
+    if aciklama and str(aciklama).strip():
+        detay_parts.append(f"Not: {str(aciklama).strip()[:160]}")
 
-    for email, u in db.get("users", {}).items():
-        for k in u.get("krediler", []):
-            if k.get("kalan_borc", 0) <= 0:
-                continue
-            if "sonraki_taksit_ts" not in k:
-                k["sonraki_taksit_ts"] = now_ts + (7 * 86400)
-            if k.get("ceza_muaf", False) and not force_all:
-                continue
-            if force_all or now_ts > float(k["sonraki_taksit_ts"]):
-                if apply_single_loan_penalty(db, email, u, k):
-                    etkilenen += 1
-    return etkilenen
+    add_dekont(db, email, "MANUEL_KREDI_CEZASI", -ceza_tutari, " | ".join(detay_parts))
+    return ceza_tutari, not_cezasi
+
+def create_loan_record(tutar, toplam_borc, hafta, haftalik_taksit, faiz_orani, auto_approved=False):
+    return {
+        "kredi_id": generate_kredi_id(),
+        "ana_para": round(float(tutar), 2),
+        "toplam_borc": round(float(toplam_borc), 2),
+        "kalan_borc": round(float(toplam_borc), 2),
+        "toplam_hafta": int(hafta),
+        "kalan_hafta": int(hafta),
+        "haftalik_taksit": round(float(haftalik_taksit), 2),
+        "faiz_orani": round(float(faiz_orani), 2),
+        "tarih": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "sonraki_taksit_ts": time.time() + (7 * 86400),
+        "gecikme_sayisi": 0,
+        "toplam_ceza": 0.0,
+        "ceza_muaf": False,
+        "oto_onay": bool(auto_approved),
+    }
+
+def record_closed_loan(db, email, user, kredi, kapanis_nedeni):
+    gecmis = db.setdefault("kredi_gecmisi", [])
+    gecmis.insert(0, {
+        "kredi_id": kredi.get("kredi_id"),
+        "email": email,
+        "ad_soyad": user.get("ad_soyad", email) if user else email,
+        "ana_para": round(float(kredi.get("ana_para", 0.0)), 2),
+        "toplam_borc": round(float(kredi.get("toplam_borc", 0.0)), 2),
+        "toplam_hafta": int(kredi.get("toplam_hafta", 3)),
+        "faiz_orani": kredi.get("faiz_orani", 0),
+        "toplam_ceza": round(float(kredi.get("toplam_ceza", 0.0)), 2),
+        "gecikme_sayisi": int(kredi.get("gecikme_sayisi", 0)),
+        "baslangic_tarihi": kredi.get("tarih", "-"),
+        "kapanis_tarihi": now_str(),
+        "kapanis_nedeni": kapanis_nedeni,
+        "oto_onay": bool(kredi.get("oto_onay", False)),
+    })
+    del gecmis[MAX_KREDI_GECMISI:]
 
 def cleanup_expired_3d(db):
     """Süresi dolan 3D Secure kart onay taleplerini temizler (kupon ve bakiye yanmaz)."""
@@ -434,7 +614,7 @@ def cleanup_expired_3d(db):
         del db["bekleyen_kart_onaylari"][oid]
     return len(expired_keys)
 
-def normalize_db(db, create_admin=False):
+def normalize_db(db, create_admin=False, _meta=None):
     for key, default in default_db().items():
         if key == "kasa":
             try:
@@ -463,6 +643,8 @@ def normalize_db(db, create_admin=False):
         u.setdefault("temsilci_kazanc", 0.0)
         u.setdefault("selfie", None)
         u.setdefault("krediler", [])
+        if not isinstance(u.get("aylik_kredi_toplam"), dict):
+            u["aylik_kredi_toplam"] = {}
         u.setdefault("satinalinan_epinler", [])
         u.setdefault("iban", generate_iban(db))
         u.setdefault("kart_no", generate_card_number(db))
@@ -474,40 +656,56 @@ def normalize_db(db, create_admin=False):
         for k in u.get("krediler", []):
             k.setdefault("sonraki_taksit_ts", time.time() + (7 * 86400))
             k.setdefault("gecikme_sayisi", 0)
+            k.setdefault("toplam_ceza", 0.0)
             k.setdefault("ceza_muaf", False)
+            k.setdefault("oto_onay", False)
 
     if create_admin and "admin" not in db["users"]:
         env_pw = os.getenv("ADMIN_PASSWORD", "1234")
         adm = new_user(db, "Sistem Yöneticisi", env_pw, admin=True, bakiye=10000.0)
         db["users"]["admin"] = adm
 
-    cleanup_expired_3d(db)
-    process_overdue_loans(db, force_all=False)
+    expired_count = cleanup_expired_3d(db)
+    if isinstance(_meta, dict):
+        _meta["expired_3d"] = expired_count
     return db
 
-def load_db():
-    cloud_data = mongo_load()
-    if cloud_data is not None:
-        return normalize_db(cloud_data)
-
+def _load_local_or_default():
     if os.path.exists(DB_FILE):
         try:
             with open(DB_FILE, "r", encoding="utf-8") as f:
-                db = json.load(f)
+                return json.load(f)
         except Exception:
-            db = default_db()
-    else:
-        db = default_db()
-    return normalize_db(db)
+            pass
+    return default_db()
+
+def load_db(_meta=None):
+    pg_status, pg_data = pg_load()
+    if pg_status == "ok":
+        return normalize_db(pg_data, _meta=_meta)
+
+    cloud_data = mongo_load()
+    if cloud_data is not None:
+        return normalize_db(cloud_data, _meta=_meta)
+
+    return normalize_db(_load_local_or_default(), _meta=_meta)
 
 def save_db(data):
-    mongo_save(data)
-    tmp = f"{DB_FILE}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, DB_FILE)
+    pg_ok = False
+    if _get_database_url() and psycopg2 is not None:
+        pg_ok = pg_save(data)
+    mongo_ok = mongo_save(data)
+    try:
+        tmp = f"{DB_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, DB_FILE)
+    except OSError as exc:
+        if not (pg_ok or mongo_ok):
+            raise exc
+        app.logger.warning(f"Yerel JSON yedek yazma hatasi (bulut kayit basarili): {exc}")
 
 @contextmanager
 def transaction():
@@ -519,6 +717,25 @@ def transaction():
 
 def init_db():
     with db_lock():
+        pg_status, pg_data = pg_load()
+        if pg_status == "error":
+            print("UYARI: Neon PostgreSQL gecici olarak erisilemiyor, init_db yazma atlandi.")
+            return
+        if pg_status == "ok":
+            db = pg_data
+            had_admin = "admin" in db.get("users", {})
+            missing_keys = any(k not in db for k in default_db())
+            normalize_db(db, create_admin=True)
+            if not had_admin or missing_keys:
+                save_db(db)
+            return
+        if pg_status == "empty":
+            cloud_data = mongo_load()
+            db = cloud_data if cloud_data is not None else _load_local_or_default()
+            normalize_db(db, create_admin=True)
+            save_db(db)
+            return
+
         db = load_db()
         normalize_db(db, create_admin=True)
         save_db(db)
@@ -544,14 +761,15 @@ def flush_backup_if_due(force=False):
         _backup_state["dirty"] = False
         _backup_state["last"] = time.time()
     try:
-        with open(DB_FILE, "rb") as f:
-            payload = {"content": f"[OTOMATİK YEDEK] Veritabanı güncellendi ({now_str()})"}
-            requests.post(
-                DISCORD_WEBHOOK_URL,
-                data=payload,
-                files={"file": ("bank_db_yedek.json", f, "application/json")},
-                timeout=15
-            )
+        db = load_db()
+        raw_bytes = json.dumps(db, indent=2, ensure_ascii=False).encode("utf-8")
+        payload = {"content": f"[OTOMATİK YEDEK] Veritabanı güncellendi ({now_str()})"}
+        requests.post(
+            DISCORD_WEBHOOK_URL,
+            data=payload,
+            files={"file": ("bank_db_yedek.json", io.BytesIO(raw_bytes), "application/json")},
+            timeout=15
+        )
     except Exception as exc:
         app.logger.warning(f"Yedekleme hatasi: {exc}")
 
@@ -800,7 +1018,7 @@ def pending_view(rid, t, db=None):
     return out
 
 def format_all_loans_for_admin(db):
-    """Sistemdeki tüm aktif kredileri tüm verileri ve gecikme durumlarıyla listeler."""
+    """Sistemdeki tüm aktif kredileri tüm verileri ve vade durumlarıyla listeler."""
     now_ts = time.time()
     out = []
     for email, u in db.get("users", {}).items():
@@ -826,10 +1044,20 @@ def format_all_loans_for_admin(db):
                 "kalan_sn": kalan_sn,
                 "vadesi_gecti": vadesi_gecti,
                 "gecikme_sayisi": int(k.get("gecikme_sayisi", 0)),
+                "toplam_ceza": round(float(k.get("toplam_ceza", 0.0)), 2),
                 "ceza_muaf": bool(k.get("ceza_muaf", False)),
+                "oto_onay": bool(k.get("oto_onay", False)),
             })
     out.sort(key=lambda x: (not x["vadesi_gecti"], x["sonraki_taksit_ts"]))
     return out
+
+def summarize_loans(tum_krediler):
+    return {
+        "aktif_adet": len(tum_krediler),
+        "toplam_ana_para": round(sum(float(k.get("ana_para", 0.0)) for k in tum_krediler), 2),
+        "toplam_kalan_borc": round(sum(float(k.get("kalan_borc", 0.0)) for k in tum_krediler), 2),
+        "vadesi_gecen_adet": sum(1 for k in tum_krediler if k.get("vadesi_gecti")),
+    }
 
 # ---------------------------------------------------------------------------
 # CSRF & GÜVENLİK
@@ -946,7 +1174,11 @@ def api_logout():
 # ---------------------------------------------------------------------------
 @app.route("/api/user-data", methods=["GET"])
 def api_user_data():
-    with transaction() as db:
+    with db_lock():
+        meta = {}
+        db = load_db(_meta=meta)
+        if meta.get("expired_3d", 0) > 0:
+            save_db(db)
         email, user = require_user(db)
         dekontlar = [
             {k: v for k, v in d.items() if k != "user_email"}
@@ -974,6 +1206,10 @@ def api_user_data():
                 "sonraki_taksit_tarihi": ts_to_str(sonraki_ts),
                 "vadesi_gecti": now_ts > sonraki_ts,
             })
+        oto_limit = max(0.0, float(db["ayarlar"].get("kredi_oto_onay_aylik_limit", 0.0) or 0.0))
+        ym = datetime.now().strftime("%Y-%m")
+        aylik_kullanilan = round(float(user.get("aylik_kredi_toplam", {}).get(ym, 0.0)), 2)
+        aylik_kalan = round(max(0.0, oto_limit - aylik_kullanilan), 2) if oto_limit > 0 else 0.0
         return jsonify(
             status="success",
             user=public_user(email, user, db),
@@ -988,6 +1224,9 @@ def api_user_data():
             temsilci_talep_var=email in db.get("temsilci_talepleri", {}),
             dogrulama_beklemede=email in db.get("dogrulama_talepleri", {}),
             ayarlar=db["ayarlar"],
+            aylik_oto_kredi_limit=round(oto_limit, 2),
+            aylik_oto_kredi_kullanilan=aylik_kullanilan,
+            aylik_oto_kredi_kalan=aylik_kalan,
         )
 
 @app.route("/api/user/toggle-3d", methods=["POST"])
@@ -1406,31 +1645,56 @@ def api_kredi_cek():
     if hafta < 3 or hafta > 12:
         raise ApiError("Kredi vadesi 3 ile 12 hafta arasında olmalıdır.")
 
+    auto_approved = False
     with transaction() as db:
         email, user = require_user(db)
         if not user.get("dogrulandi"):
             raise ApiError("Kısıtlı Hesap: Kredi çekmek için hesap doğrulaması şarttır.", 403)
         if len(user.get("krediler", [])) >= MAX_AKTIF_KREDI:
             raise ApiError(f"Aynı anda en fazla {MAX_AKTIF_KREDI} adet aktif krediniz olabilir.")
-        ensure_pending_room(db, email)
 
         base_faiz = db["ayarlar"].get("kredi_faiz", 0.05)
         carpan = 1.0 + ((hafta - 3) / 9.0) * 1.1
         oran = base_faiz * carpan
         toplam = round(tutar + (tutar * oran), 2)
         taksit = round(toplam / hafta, 2)
+        faiz_pct = round(oran * 100, 2)
 
-        db["bekleyen_talepler"][generate_req_id()] = {
-            "tur": "kredi",
-            "user_id": email,
-            "tutar": tutar,
-            "toplam_borc": toplam,
-            "hafta": hafta,
-            "haftalik_taksit": taksit,
-            "faiz_orani": round(oran * 100, 2),
-            "tarih": datetime.now().strftime("%d/%m/%Y %H:%M"),
-        }
-    return jsonify(status="success", message=f"{tutar} TL için kredi talebi gönderildi.")
+        oto_limit = max(0.0, float(db["ayarlar"].get("kredi_oto_onay_aylik_limit", 0.0) or 0.0))
+        ym = datetime.now().strftime("%Y-%m")
+        aylik_map = user.setdefault("aylik_kredi_toplam", {})
+        aylik_kullanilan = round(float(aylik_map.get(ym, 0.0)), 2)
+
+        if oto_limit > 0 and round(aylik_kullanilan + tutar, 2) <= oto_limit:
+            kredi_obj = create_loan_record(tutar, toplam, hafta, taksit, faiz_pct, auto_approved=True)
+            user["bakiye"] = round(user["bakiye"] + tutar, 2)
+            user["krediler"].append(kredi_obj)
+            aylik_map[ym] = round(aylik_kullanilan + tutar, 2)
+            add_dekont(
+                db, email, "KREDI_CEKIM", tutar,
+                f"Otomatik Onaylı Kredi ({hafta} Hafta, Kredi: {kredi_obj['kredi_id']})"
+            )
+            auto_approved = True
+        else:
+            ensure_pending_room(db, email)
+            db["bekleyen_talepler"][generate_req_id()] = {
+                "tur": "kredi",
+                "user_id": email,
+                "tutar": tutar,
+                "toplam_borc": toplam,
+                "hafta": hafta,
+                "haftalik_taksit": taksit,
+                "faiz_orani": faiz_pct,
+                "tarih": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            }
+
+    if auto_approved:
+        return jsonify(
+            status="success",
+            auto_approved=True,
+            message=f"{tutar:.2f} TL krediniz aylık otomatik onay limiti kapsamında anında onaylandı ve hesabınıza aktarıldı!"
+        )
+    return jsonify(status="success", auto_approved=False, message=f"{tutar} TL için kredi talebi gönderildi.")
 
 @app.route("/api/action/kredi-ode-haftalik", methods=["POST"])
 def api_kredi_haftalik():
@@ -1455,6 +1719,7 @@ def api_kredi_haftalik():
         add_dekont(db, email, "KREDI_TAKSIT_ODEME", taksit, f"Kredi Taksiti: {kredi_id}")
 
         if kredi["kalan_borc"] <= 0 or kredi["kalan_hafta"] <= 0:
+            record_closed_loan(db, email, user, kredi, "Taksit Ödemesi ile Kapandı")
             user["krediler"] = [k for k in user["krediler"] if k["kredi_id"] != kredi_id]
             msg = "Kredi borcu tamamen kapandı."
         else:
@@ -1477,6 +1742,7 @@ def api_kredi_tamami():
         user["bakiye"] = round(user["bakiye"] - toplam, 2)
         db["kasa"] = round(db["kasa"] + toplam, 2)
         user["kredi_notu"] += 50
+        record_closed_loan(db, email, user, kredi, "Tamamı Ödenerek Kapatıldı")
         user["krediler"] = [k for k in user["krediler"] if k["kredi_id"] != kredi_id]
         add_dekont(db, email, "KREDI_KAPAMA", toplam, f"Kredi Kapatıldı: {kredi_id}")
     return jsonify(status="success", message=f"{toplam} TL ödenerek kredi kapatıldı.")
@@ -2316,9 +2582,15 @@ def api_aethel_checkout_retry_webhook():
 @app.route("/api/admin/users", methods=["GET"])
 @app.route("/api/admin/overview", methods=["GET"])
 def api_admin_users():
-    with transaction() as db:
+    with db_lock():
+        meta = {}
+        db = load_db(_meta=meta)
+        if meta.get("expired_3d", 0) > 0:
+            save_db(db)
         require_admin(db)
         toplam_dolasim = round(sum(u.get("bakiye", 0) for u in db["users"].values() if not u.get("is_admin")), 2)
+        tum_krediler = format_all_loans_for_admin(db)
+        kredi_ozet = summarize_loans(tum_krediler)
         return jsonify(
             status="success",
             users=db["users"],
@@ -2329,7 +2601,10 @@ def api_admin_users():
             dogrulama_talepleri=db.get("dogrulama_talepleri", {}),
             is_hesabi_talepleri=db.get("is_hesabi_talepleri", {}),
             temsilci_talepleri=db.get("temsilci_talepleri", {}),
-            tum_krediler=format_all_loans_for_admin(db),
+            tum_krediler=tum_krediler,
+            kredi_ozet=kredi_ozet,
+            kredi_gecmisi=db.get("kredi_gecmisi", [])[:200],
+            db_backend=active_db_backend(),
             epin_urunler=db.get("epin_urunler", {}),
             kuponlar=db.get("kuponlar", {}),
         )
@@ -2394,7 +2669,7 @@ def api_admin_manage_loan():
             raise ApiError("Kredi kaydı bulunamadı.")
 
         if action == "ek_zaman":
-            ek_gun = int(float(str(data.get("gun") or db["ayarlar"].get("kredi_ek_zaman_gun", 7))))
+            ek_gun = max(1, int(float(str(data.get("gun") or db["ayarlar"].get("kredi_ek_zaman_gun", 7)))))
             baz_ts = max(time.time(), float(kredi.get("sonraki_taksit_ts", time.time())))
             kredi["sonraki_taksit_ts"] = baz_ts + (ek_gun * 86400)
             return jsonify(status="success", message=f"{kredi_id} kredisinin taksit vadesine +{ek_gun} gün ek süre tanındı.")
@@ -2402,23 +2677,47 @@ def api_admin_manage_loan():
         elif action == "muaf_degistir":
             yeni_muaf = not bool(kredi.get("ceza_muaf", False))
             kredi["ceza_muaf"] = yeni_muaf
-            durum_str = "Cezadan Muaf Tutuldu" if yeni_muaf else "Otomatik Ceza Denetimine Dahil Edildi"
+            durum_str = "Cezadan Muaf Tutuldu" if yeni_muaf else "Standart Durum"
             return jsonify(status="success", message=f"{kredi_id} kredisi güncellendi: {durum_str}.")
 
         elif action == "manuel_ceza":
-            apply_single_loan_penalty(db, target, u, kredi)
-            return jsonify(status="success", message=f"{kredi_id} kredisine manuel gecikme cezası ve kredi notu düşümü uygulandı.")
+            ceza_t, not_c = apply_single_loan_penalty(
+                db,
+                target,
+                u,
+                kredi,
+                custom_ceza_tutari=data.get("ceza_tutari"),
+                custom_not_cezasi=data.get("not_cezasi"),
+                aciklama=data.get("aciklama"),
+            )
+            return jsonify(
+                status="success",
+                message=f"{kredi_id} kredisine manuel ceza uygulandı (+{ceza_t:.2f} TL borç, -{not_c} kredi puanı).",
+            )
 
         elif action == "duzenle":
-            yeni_borc = parse_amount(data.get("kalan_borc"), "kalan borç")
-            yeni_taksit = parse_amount(data.get("haftalik_taksit"), "haftalık taksit")
+            try:
+                yeni_borc = round(float(str(data.get("kalan_borc")).replace(",", ".")), 2)
+                yeni_taksit = round(float(str(data.get("haftalik_taksit")).replace(",", ".")), 2)
+            except (TypeError, ValueError):
+                raise ApiError("Geçerli kalan borç ve haftalık taksit değeri girin.")
+            if math.isnan(yeni_borc) or math.isinf(yeni_borc) or yeni_borc < 0 or yeni_borc > MAX_TUTAR:
+                raise ApiError("Kalan borç 0 ile maksimum limit arasında olmalıdır.")
+            if math.isnan(yeni_taksit) or math.isinf(yeni_taksit) or yeni_taksit < 0 or yeni_taksit > MAX_TUTAR:
+                raise ApiError("Haftalık taksit 0 ile maksimum limit arasında olmalıdır.")
             yeni_hafta = max(1, int(float(str(data.get("kalan_hafta", kredi.get("kalan_hafta", 1))))))
             kredi["kalan_borc"] = yeni_borc
             kredi["haftalik_taksit"] = yeni_taksit
             kredi["kalan_hafta"] = yeni_hafta
+            if yeni_borc == 0:
+                record_closed_loan(db, target, u, kredi, "Yönetici Düzenlemesi ile Kapatıldı")
+                u["krediler"] = [k for k in u.get("krediler", []) if k.get("kredi_id") != kredi_id]
+                add_dekont(db, target, "KREDI_KAPAMA", 0.0, f"Kredi ({kredi_id}) yönetici düzenlemesi ile sıfırlandı.")
+                return jsonify(status="success", message=f"{kredi_id} kredisi sıfırlandı ve kapatıldı.")
             return jsonify(status="success", message=f"{kredi_id} kredi bilgileri güncellendi.")
 
         elif action == "sil":
+            record_closed_loan(db, target, u, kredi, "Yönetici Tarafından Kapatıldı")
             u["krediler"] = [k for k in u.get("krediler", []) if k.get("kredi_id") != kredi_id]
             add_dekont(db, target, "KREDI_SILINDI", 0.0, f"Kredi ({kredi_id}) Merkez Bankası tarafından kapatıldı/silindi.")
             return jsonify(status="success", message=f"{kredi_id} kredisi sistemden kaldırıldı.")
@@ -2427,10 +2726,10 @@ def api_admin_manage_loan():
 
 @app.route("/api/admin/trigger-overdue-loans", methods=["POST"])
 def api_admin_trigger_overdue_loans():
-    with transaction() as db:
+    with db_lock():
+        db = load_db()
         require_admin(db)
-        etkilenen = process_overdue_loans(db, force_all=False)
-    return jsonify(status="success", message=f"Vade kontrolü tamamlandı. Vadesi geçen {etkilenen} krediye ceza uygulandı.")
+    raise ApiError("Otomatik gecikme ceza sistemi kaldırıldı. Krediler & Borçlar sekmesinden istediğiniz krediye manuel ceza verebilirsiniz.", 400)
 
 @app.route("/api/admin/delete-user", methods=["POST"])
 def api_admin_delete_user():
@@ -2522,6 +2821,7 @@ def api_admin_edit_user():
     if action in ("bakiye_ekle", "bakiye_kes"):
         amount = parse_amount(data.get("amount"), "tutar", required=True)
 
+    custom_msg = f"{target} kullanıcısı güncellendi."
     with transaction() as db:
         require_admin(db)
         u = db["users"].get(target)
@@ -2534,6 +2834,43 @@ def api_admin_edit_user():
         elif action == "bakiye_kes":
             u["bakiye"] = max(0.0, round(u["bakiye"] - amount, 2))
             add_dekont(db, target, "ADMIN_BAKIYE_KES", amount, "Yönetici Bakiye Düzeltmesi")
+        elif action == "kredi_notu_ayarla":
+            raw_not = data.get("kredi_notu") if data.get("kredi_notu") is not None else data.get("amount", "")
+            try:
+                yeni_not = int(float(str(raw_not).strip().replace(",", ".")))
+            except (TypeError, ValueError):
+                raise ApiError("Geçerli bir kredi puanı girin.")
+            if yeni_not < 0 or yeni_not > 10000:
+                raise ApiError("Kredi puanı 0 ile 10000 arasında olmalıdır.")
+            eski_not = int(u.get("kredi_notu", 1000))
+            u["kredi_notu"] = yeni_not
+            add_dekont(db, target, "ADMIN_KREDI_NOTU", 0.0, f"Yönetici Kredi Puanı Güncellemesi: {eski_not} -> {yeni_not}")
+            custom_msg = f"{target} kredi puanı {eski_not} -> {yeni_not} olarak güncellendi."
+        elif action == "manuel_ceza":
+            try:
+                ceza_tutari = max(0.0, round(float(str(data.get("ceza_tutari") if data.get("ceza_tutari") not in (None, "") else 0).replace(",", ".")), 2))
+                not_cezasi = max(0, int(float(str(data.get("not_cezasi") if data.get("not_cezasi") not in (None, "") else 0).replace(",", "."))))
+            except (TypeError, ValueError):
+                raise ApiError("Geçerli bir ceza tutarı ve kredi puanı düşümü girin.")
+            if ceza_tutari <= 0 and not_cezasi <= 0:
+                raise ApiError("Ceza tutarı veya kredi puanı düşümünden en az biri 0'dan büyük olmalıdır.")
+            eski_bakiye = round(float(u.get("bakiye", 0.0)), 2)
+            kesilen = min(eski_bakiye, ceza_tutari) if ceza_tutari > 0 else 0.0
+            if kesilen > 0:
+                u["bakiye"] = round(eski_bakiye - kesilen, 2)
+                db["kasa"] = round(db["kasa"] + kesilen, 2)
+            if not_cezasi > 0:
+                u["kredi_notu"] = max(0, int(u.get("kredi_notu", 1000)) - not_cezasi)
+            aciklama = str(data.get("aciklama") or "").strip()
+            detay_parts = ["Yönetici Manuel Ceza"]
+            if ceza_tutari > 0:
+                detay_parts.append(f"-{kesilen:.2f} TL bakiye")
+            if not_cezasi > 0:
+                detay_parts.append(f"-{not_cezasi} kredi puanı")
+            if aciklama:
+                detay_parts.append(f"Not: {aciklama[:160]}")
+            add_dekont(db, target, "MANUEL_CEZA", -kesilen, " | ".join(detay_parts))
+            custom_msg = f"{target} kullanıcısına manuel ceza uygulandı (-{kesilen:.2f} TL, -{not_cezasi} kredi puanı)."
         elif action == "dondur":
             u["durum"] = "dondurulmus"
         elif action == "aktif_et":
@@ -2547,7 +2884,7 @@ def api_admin_edit_user():
             if u["is_temsilci"] and target in db.get("temsilci_talepleri", {}):
                 del db["temsilci_talepleri"][target]
 
-    return jsonify(status="success", message=f"{target} kullanıcısı güncellendi.")
+    return jsonify(status="success", message=custom_msg)
 
 @app.route("/api/admin/update-settings", methods=["POST"])
 def api_admin_update_settings():
@@ -2556,19 +2893,23 @@ def api_admin_update_settings():
         require_admin(db)
         float_keys = (
             "komisyon_odeme", "komisyon_cekme", "komisyon_havale", "havale_sinir",
-            "kisitli_gunluk_havale", "kredi_faiz", "gecikme_cezasi",
-            "kredi_gecikme_ceza_orani", "komisyon_epin_satis", "komisyon_slip",
-            "temsilci_kar_payi_orani", "referans_dogrulama_odulu"
+            "kisitli_gunluk_havale", "kredi_faiz", "kredi_oto_onay_aylik_limit",
+            "gecikme_cezasi", "kredi_gecikme_ceza_orani", "komisyon_epin_satis",
+            "komisyon_slip", "temsilci_kar_payi_orani", "referans_dogrulama_odulu"
         )
-        int_keys = (
-            "gecikme_kredi_notu_ceza", "kredi_ek_zaman_gun",
-            "ucd_onay_suresi_dk", "canli_yenileme_sn"
-        )
+        nonneg_int_keys = ("gecikme_kredi_notu_ceza",)
+        pos_int_keys = ("kredi_ek_zaman_gun", "ucd_onay_suresi_dk", "canli_yenileme_sn")
 
         for k in float_keys:
             if k in data and data[k] not in (None, ""):
-                db["ayarlar"][k] = float(str(data[k]).replace(",", "."))
-        for k in int_keys:
+                val = float(str(data[k]).replace(",", "."))
+                if k == "kredi_oto_onay_aylik_limit":
+                    val = max(0.0, round(val, 2))
+                db["ayarlar"][k] = val
+        for k in nonneg_int_keys:
+            if k in data and data[k] not in (None, ""):
+                db["ayarlar"][k] = max(0, int(float(str(data[k]).replace(",", "."))))
+        for k in pos_int_keys:
             if k in data and data[k] not in (None, ""):
                 db["ayarlar"][k] = max(1, int(float(str(data[k]).replace(",", "."))))
 
@@ -2592,23 +2933,20 @@ def api_admin_approve_request():
                 distribute_kasa_profit(db, u_email, talep["toplam"], "Hızlı Ödeme")
                 add_dekont(db, u_email, "SATIN_ALIM", talep["tutar"], f"Ürün: {talep.get('link')}")
             elif talep["tur"] == "kredi":
-                kredi_obj = {
-                    "kredi_id": generate_kredi_id(),
-                    "ana_para": talep["tutar"],
-                    "toplam_borc": talep["toplam_borc"],
-                    "kalan_borc": talep["toplam_borc"],
-                    "toplam_hafta": talep["hafta"],
-                    "kalan_hafta": talep["hafta"],
-                    "haftalik_taksit": talep["haftalik_taksit"],
-                    "faiz_orani": talep["faiz_orani"],
-                    "tarih": datetime.now().strftime("%d/%m/%Y %H:%M"),
-                    "sonraki_taksit_ts": time.time() + (7 * 86400),
-                    "gecikme_sayisi": 0,
-                    "ceza_muaf": False,
-                }
+                kredi_obj = create_loan_record(
+                    talep["tutar"],
+                    talep["toplam_borc"],
+                    talep["hafta"],
+                    talep["haftalik_taksit"],
+                    talep["faiz_orani"],
+                    auto_approved=False,
+                )
                 user["bakiye"] = round(user["bakiye"] + talep["tutar"], 2)
                 user["krediler"].append(kredi_obj)
-                add_dekont(db, u_email, "KREDI_CEKIM", talep["tutar"], f"Kredi Onaylandı ({talep['hafta']} Hafta)")
+                ym = datetime.now().strftime("%Y-%m")
+                aylik_map = user.setdefault("aylik_kredi_toplam", {})
+                aylik_map[ym] = round(float(aylik_map.get(ym, 0.0)) + float(talep["tutar"]), 2)
+                add_dekont(db, u_email, "KREDI_CEKIM", talep["tutar"], f"Kredi Onaylandı ({talep['hafta']} Hafta, Kredi: {kredi_obj['kredi_id']})")
             elif talep["tur"] == "para_yatirma":
                 user["bakiye"] = round(user["bakiye"] + talep["tutar"], 2)
                 add_dekont(db, u_email, "PARA_YATIRMA", talep["tutar"], f"Dekont: {talep.get('kanit')}")
@@ -2640,9 +2978,7 @@ def api_admin_verify_user():
 def api_admin_backup():
     db = load_db()
     require_admin(db)
-    with db_lock():
-        with open(DB_FILE, "rb") as f:
-            raw = f.read()
+    raw = json.dumps(db, indent=2, ensure_ascii=False).encode("utf-8")
     name = f"dekontika_yedek_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
     return Response(raw, mimetype="application/json", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
